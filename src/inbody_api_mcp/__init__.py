@@ -4,4 +4,4 @@ from .backend import InBodyError, create_client
 from .client import InBodyClient
 from .plus import InBodyPlusClient
 
-__all__ = ["InBodyClient", "InBodyPlusClient", "InBodyError", "create_client"]
+__all__ = ["InBodyClient", "InBodyError", "InBodyPlusClient", "create_client"]
