@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import httpx
 
-from inbody_api_mcp import InBodyClient, InBodyError, server
+from inbody_api_mcp import InBodyClient, InBodyError, InBodyPlusClient, server
 
 WORKERS = 8
 
@@ -29,11 +29,53 @@ class ServerConcurrencyTests(unittest.TestCase):
     def test_lazy_client_is_a_singleton(self):
         with (
             patch.object(server, "_client", None),
-            patch.object(server, "InBodyClient", side_effect=object) as factory,
+            patch.object(server, "create_client", side_effect=object) as factory,
         ):
             clients = concurrent_calls(server._get_client)
         factory.assert_called_once_with()
         self.assertTrue(all(client is clients[0] for client in clients))
+
+
+class PlusConcurrencyTests(unittest.TestCase):
+    def test_first_reads_and_rejections_share_one_login_each(self):
+        first_reads = threading.Barrier(WORKERS, timeout=5)
+        logins = []
+
+        def respond(request):
+            if request.url.path == "/onboarding/login":
+                token = f"fixture-token-{len(logins) + 1}"
+                logins.append(token)
+                data = {"AccessToken": token}
+            else:
+                self.assertEqual(request.url.path, "/setting/profile/current-info")
+                if request.headers["Authorization"] == "Bearer fixture-token-1":
+                    first_reads.wait()
+                    return httpx.Response(401)
+                self.assertEqual(
+                    request.headers["Authorization"], "Bearer fixture-token-2"
+                )
+                data = {"MeasureDataCount": 2}
+            return httpx.Response(200, json={"IsSuccess": True, "Data": data})
+
+        with (
+            patch.dict(
+                os.environ,
+                clear=True,
+                INBODY_LOGIN_ID="test+plus@example.com",
+                INBODY_LOGIN_PW="fixture-password",
+            ),
+            httpx.Client(
+                base_url="https://plus.fixture.invalid",
+                transport=httpx.MockTransport(respond),
+                trust_env=False,
+            ) as http,
+            patch.object(httpx, "Client", return_value=http),
+            self.assertLogs("inbody_api_mcp.backend", level="WARNING") as logs,
+        ):
+            client = InBodyPlusClient()
+            self.assertEqual(concurrent_calls(client.get_scan_count), [2] * WORKERS)
+        self.assertEqual(len(logins), 2)
+        self.assertEqual(len(logs.records), 1)
 
 
 class ClientConcurrencyTests(unittest.TestCase):
@@ -41,7 +83,7 @@ class ClientConcurrencyTests(unittest.TestCase):
         self.enterContext(
             patch.dict(
                 os.environ,
-                INBODY_LOGIN_ID="fixture-login",
+                INBODY_LOGIN_ID="2025550100",
                 INBODY_LOGIN_PW="fixture-password",
                 INBODY_COUNTRY_CODE="US",
                 PYTHON_DOTENV_DISABLED="1",
@@ -83,7 +125,7 @@ class ClientConcurrencyTests(unittest.TestCase):
             with self.lock:
                 self.logins += 1
                 session_id = 1 if self.reuse_token else self.logins
-            self.assertEqual(body["LoginID"], "fixture-login")
+            self.assertEqual(body["LoginID"], "2025550100")
             self.assertEqual(body["LoginPW"], "fixture-password")
             if self.login_error:
                 return httpx.Response(
@@ -183,7 +225,7 @@ class ClientConcurrencyTests(unittest.TestCase):
 
     def test_failed_first_login_is_shared_and_recovers_after_backoff(self):
         self.login_error = 200
-        with patch("inbody_api_mcp.client.monotonic", return_value=100) as clock:
+        with patch("inbody_api_mcp.backend.monotonic", return_value=100) as clock:
             concurrent_calls(self.assert_login_fails)
             self.assertEqual(self.logins, 1)
             self.assertEqual(self.reads, [])
@@ -234,9 +276,10 @@ class ClientConcurrencyTests(unittest.TestCase):
     def test_auth_logs_exclude_credentials_token_uid_and_upstream_errors(self):
         self.reject_reads = 1
         self.rejection = 200
-        with self.assertLogs("inbody_api_mcp.client", level="INFO") as logs:
+        with self.assertLogs("inbody_api_mcp", level="DEBUG") as logs:
             self.assertEqual(self.client.get_scan_count(), 0)
             self.login_error = 200
             with self.assertRaises(InBodyError):
                 self.client.login()
         self.assertNotIn("fixture-", "\n".join(logs.output))
+        self.assertNotIn("2025550100", "\n".join(logs.output))

@@ -1,5 +1,7 @@
-"""InBody MCP server using the mobile REST API."""
+"""Read profiles and body composition scans from InBody and InBody+."""
 
-from .client import InBodyClient, InBodyError
+from .backend import InBodyError, create_client
+from .client import InBodyClient
+from .plus import InBodyPlusClient
 
-__all__ = ["InBodyClient", "InBodyError"]
+__all__ = ["InBodyClient", "InBodyPlusClient", "InBodyError", "create_client"]

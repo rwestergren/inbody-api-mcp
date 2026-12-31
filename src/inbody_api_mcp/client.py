@@ -11,22 +11,19 @@ Auth model:
   - POST {api}/V2/Main/GetLoginWithSyncDataPartV2 with LoginID/LoginPW returns a
     JWT `Token` (24h lifetime), a `RefreshToken`, and the user profile incl. UID.
   - Authenticated calls send `Authorization: Bearer <JWT>`.
-
-This client scopes itself to authentication and read-only InBody scan data.
 """
 
 import logging
 import os
-import threading
-from dataclasses import dataclass
-from time import monotonic
 
 import httpx
+
+from .backend import Backend, InBodyConfigError, InBodyError, _Session, credentials
+from .normalize import find_scan, scan_count
 
 logger = logging.getLogger(__name__)
 
 COMMON_URL = "https://appapicommon.lookinbody.com"
-_LOGIN_BACKOFF_SECONDS = 30
 
 # Sentinel sync datetime the app uses to request "everything".
 _FULL_SYNC_DATETIME = "1990-01-01 11:11:11"
@@ -47,33 +44,20 @@ _UA_OKHTTP = "okhttp/4.12.0"
 _UA_DALVIK = "Dalvik/2.1.0 (Linux; U; Android 14; Pixel 6 Pro Build/AP2A.240905.003.F1)"
 
 
-class InBodyError(Exception):
-    """Raised when an InBody API call fails."""
-
-
-class InBodyConfigError(InBodyError):
-    """Local configuration guidance safe to show to the caller."""
-
-
-@dataclass(frozen=True, repr=False)
-class _Session:
-    token: str
-    uid: str
-
-
-class InBodyClient:
+class InBodyClient(Backend):
     """Stateful client for the InBody mobile API.
 
     Resolves the regional API host, logs in with ID/password, caches the JWT in
     memory, and re-authenticates automatically when the session expires.
     """
 
+    # Legacy can report expiry with just "expired" or "Token is null".
+    _auth_markers = ("token", "auth", "expire")
+
     def __init__(self) -> None:
+        super().__init__()
         self._api_base: str | None = None
         self._country_number: str | None = None
-        self._session: _Session | None = None
-        self._retry_login_at = 0.0
-        self._lock = threading.RLock()
         self._http = httpx.Client(
             headers={
                 "User-Agent": _UA_OKHTTP,
@@ -88,12 +72,11 @@ class InBodyClient:
     # ------------------------------------------------------------------
 
     def _get_credentials(self) -> tuple[str, str, str]:
-        login_id = os.getenv("INBODY_LOGIN_ID")
-        password = os.getenv("INBODY_LOGIN_PW")
+        login_id, password = credentials()
         country = os.getenv("INBODY_COUNTRY_CODE", "US")
-        if not login_id or not password:
+        if not login_id.isascii() or not login_id.isdigit():
             raise InBodyConfigError(
-                "INBODY_LOGIN_ID and INBODY_LOGIN_PW env vars must be set"
+                "Legacy INBODY_LOGIN_ID must be a phone number (digits only)."
             )
         return login_id, password, country
 
@@ -128,18 +111,21 @@ class InBodyClient:
     def _resolve_region(self) -> tuple[str, str]:
         _, _, country = self._get_credentials()
         payload = self._envelope("", SyncDatetime=_FULL_SYNC_DATETIME)
-        resp = self._http.post(f"{COMMON_URL}/CommonAPI/GetCountryInfoV2", json=payload)
-        resp.raise_for_status()
-        data = resp.json()
-        if not data.get("IsSuccess"):
-            raise InBodyError("Could not resolve the InBody API region")
-
-        rows = data.get("Data", []) or []
+        response = self._request(
+            "POST",
+            f"{COMMON_URL}/CommonAPI/GetCountryInfoV2",
+            "GetCountryInfoV2",
+            json=payload,
+        )
+        rows = response.get("Data")
+        if not isinstance(rows, list):
+            raise InBodyError("GetCountryInfoV2 returned invalid country data.")
         api_row = next(
             (
                 r
                 for r in rows
-                if r.get("Type") == "API"
+                if isinstance(r, dict)
+                and r.get("Type") == "API"
                 and str(r.get("Code2")).upper() == country.upper()
             ),
             None,
@@ -151,7 +137,11 @@ class InBodyClient:
 
         # The version segment (e.g. "/V2") is already part of the per-endpoint
         # paths we send, so we keep only the bare domain as the base.
-        return api_row["Domain"].rstrip("/"), str(api_row.get("Number"))
+        domain = api_row.get("Domain")
+        if not isinstance(domain, str) or not domain.startswith("https://"):
+            raise InBodyError("GetCountryInfoV2 returned an invalid API host.")
+        logger.debug("Resolved regional InBody API host")
+        return domain.rstrip("/"), str(api_row.get("Number"))
 
     def _country_code(self) -> str:
         """Numeric phone code (CountryCode) for request bodies, e.g. '1' for US."""
@@ -162,20 +152,6 @@ class InBodyClient:
     # ------------------------------------------------------------------
     # Authentication
     # ------------------------------------------------------------------
-
-    def login(self) -> None:
-        """Explicitly authenticate, even during automatic login backoff."""
-        with self._lock:
-            self._session = None
-            try:
-                self._session = self._login_locked()
-            except InBodyConfigError:
-                raise
-            except InBodyError, httpx.HTTPError, ValueError:
-                # Queued reads must not each submit the same failed password.
-                self._retry_login_at = monotonic() + _LOGIN_BACKOFF_SECONDS
-                raise
-            self._retry_login_at = 0.0
 
     def _login_locked(self) -> _Session:
         login_id, password, _ = self._get_credentials()
@@ -202,78 +178,45 @@ class InBodyClient:
             SyncType="Main;InBody;Exercise;Nutrition;Sleep;EasyTrainning;BasalMedical;",
         )
 
-        logger.info("Authenticating with InBody")
-        resp = self._http.post(
-            f"{base}/V2/Main/GetLoginWithSyncDataPartV2", json=payload
+        data = self._request(
+            "POST",
+            f"{base}/V2/Main/GetLoginWithSyncDataPartV2",
+            "InBody login",
+            login=True,
+            json=payload,
         )
-        resp.raise_for_status()
-        data = resp.json()
-
-        if not isinstance(data, dict) or not data.get("IsSuccess"):
-            raise InBodyError("InBody authentication failed")
-
-        token = data.get("Token")
         profile = data.get("Data")
-        if not token or not isinstance(profile, dict) or not profile.get("UID"):
-            raise InBodyError("InBody authentication returned an incomplete session")
-        logger.info("InBody authentication succeeded")
-        return _Session(token, profile["UID"])
-
-    def _ensure_auth(self, rejected: _Session | None = None) -> _Session:
-        with self._lock:
-            # A new login may return the same token. Compare the session we sent.
-            if self._session is not rejected:
-                if self._session is None:
-                    raise InBodyError("InBody authentication failed")
-                return self._session
-            if monotonic() < self._retry_login_at:
-                raise InBodyError("InBody authentication failed")
-            self.login()
-            assert self._session is not None
-            return self._session
-
-    def _auth_headers(self, token: str) -> dict:
-        return {
-            "Authorization": f"Bearer {token}",
-            "User-Agent": _UA_DALVIK,
-            "Content-Type": "application/json; charset=UTF-8",
-            "Accept": "application/json",
-        }
+        if not isinstance(profile, dict) or not profile.get("UID"):
+            raise InBodyError("Login succeeded but no UID returned")
+        return _Session(data.get("Token"), profile["UID"])
 
     @property
     def uid(self) -> str:
-        return self._ensure_auth().uid
+        uid = self._ensure_auth().uid
+        assert uid is not None
+        return uid
 
     # ------------------------------------------------------------------
     # Request helper
     # ------------------------------------------------------------------
 
-    def _post(self, path: str, payload: dict, *, uid_key: str = "uid") -> dict:
-        """Authenticated POST; retry one rejected token with a fresh session."""
-        base = self._resolve_api_base()
-        session = self._ensure_auth()
-
-        for attempt in range(2):
-            resp = self._http.post(
-                f"{base}{path}",
-                json={**payload, uid_key: session.uid},
-                headers=self._auth_headers(session.token),
-            )
-
-            if resp.status_code not in (401, 403) or attempt:
-                resp.raise_for_status()
-                data = resp.json()
-                if not isinstance(data, dict) or data.get("IsSuccess"):
-                    return data
-                error = str(data.get("ErrorMsg") or "").lower()
-                if attempt or not any(s in error for s in ("token", "auth", "expire")):
-                    raise InBodyError("InBody API request failed")
-            session = self._ensure_auth(rejected=session)
-
-        raise AssertionError("unreachable")
+    def _post(
+        self, path: str, payload: dict, *, uid_key: str = "uid"
+    ) -> dict | list | None:
+        return self._read(
+            "POST",
+            f"{self._resolve_api_base()}{path}",
+            json=payload,
+            uid_key=uid_key,
+            headers={
+                "User-Agent": _UA_DALVIK,
+                "Content-Type": "application/json; charset=UTF-8",
+                "Accept": "application/json",
+            },
+        )
 
     # ------------------------------------------------------------------
-    # Read-only data methods
+    # Profile and scans
     # ------------------------------------------------------------------
 
     def get_user_info(self) -> dict:
@@ -287,9 +230,12 @@ class InBodyClient:
             Language="en-US",
             UseInBodyHomeDevice="false",
         )
-        data = self._post("/V2/Main/GetUserInfo", payload)
-        records = data.get("Data") or []
-        if not records:
+        records = self._post("/V2/Main/GetUserInfo", payload)
+        if (
+            not isinstance(records, list)
+            or not records
+            or not isinstance(records[0], dict)
+        ):
             raise InBodyError("GetUserInfo returned no profile data")
         return records[0]
 
@@ -301,8 +247,13 @@ class InBodyClient:
             SyncDatetimeInBody=_FULL_SYNC_DATETIME,
             UseInBodyHomeDevice="false",
         )
-        data = self._post("/V2/InBody/GetInBodyDataTotalCount", payload, uid_key="UID")
-        return int((data.get("Data") or {}).get("InBodyDataCount", 0))
+        data = (
+            self._post("/V2/InBody/GetInBodyDataTotalCount", payload, uid_key="UID")
+            or {}
+        )
+        if not isinstance(data, dict):
+            raise InBodyError("Invalid scan count response.")
+        return scan_count(data.get("InBodyDataCount", 0))
 
     def get_scans(self, number: int = 20, index: int = 0) -> list[dict]:
         """Fetch raw InBody scan records (paginated).
@@ -324,5 +275,12 @@ class InBodyClient:
             Language="en-US",
             UseInBodyHomeDevice="false",
         )
-        data = self._post("/V2/InBody/GetInBodyData", payload)
-        return data.get("Data") or []
+        records = self._post("/V2/InBody/GetInBodyData", payload) or []
+        if not isinstance(records, list) or not all(
+            isinstance(r, dict) for r in records
+        ):
+            raise InBodyError("Invalid scan data.")
+        return records
+
+    def get_scan(self, raw_datetime: str | None = None) -> dict | None:
+        return find_scan(self.get_scans(number=100), raw_datetime)

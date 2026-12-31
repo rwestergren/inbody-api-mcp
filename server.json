@@ -1,36 +1,52 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.rwestergren/inbody-api-mcp",
-  "description": "MCP server for InBody body-composition data — scans, body fat, muscle mass, body water",
+  "description": "Access InBody and InBody+ profiles, scan history, and body composition metrics",
   "repository": {
     "url": "https://github.com/rwestergren/inbody-api-mcp",
     "source": "github"
   },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "inbody-api-mcp",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
-          "name": "INBODY_LOGIN_ID",
-          "description": "The phone number used to register your InBody account (digits only, no country code).",
-          "isRequired": true,
+          "name": "INBODY_BACKEND",
+          "description": "legacy for InBody phone login or plus for US InBody+ email login.",
+          "default": "legacy",
+          "choices": ["legacy", "plus"],
+          "isRequired": false,
           "isSecret": false
         },
         {
+          "name": "INBODY_LOGIN_ID",
+          "description": "Legacy: registration phone (digits only, no country code). Plus: sign-in email address.",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
           "name": "INBODY_LOGIN_PW",
-          "description": "Your InBody account password",
+          "description": "Password for the selected InBody or InBody+ service. Direct Google login is unsupported.",
           "isRequired": true,
           "isSecret": true
         },
         {
           "name": "INBODY_COUNTRY_CODE",
-          "description": "ISO country code selecting the regional API host (defaults to US).",
+          "description": "ISO country code for legacy routing. InBody+ supports US only.",
+          "default": "US",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "INBODY_TIME_ZONE",
+          "description": "InBody+ only: IANA time zone for requests.",
+          "default": "America/New_York",
           "isRequired": false,
           "isSecret": false
         }
