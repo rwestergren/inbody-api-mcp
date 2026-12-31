@@ -2,17 +2,26 @@
 
 import json
 import logging
+import threading
 from datetime import datetime
+from importlib.metadata import PackageNotFoundError, version
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 
-from .client import InBodyClient
+from .client import InBodyClient, InBodyConfigError
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 
-mcp = FastMCP(
+def _server_version() -> str:
+    try:
+        return version("inbody-api-mcp")
+    except PackageNotFoundError:
+        return "0+unknown"
+
+
+mcp = MCPServer(
     "inbody",
+    version=_server_version(),
     instructions=(
         "InBody MCP server for body-composition data via the mobile REST API. "
         "Provides read-only access to InBody scans (body fat, muscle mass, body "
@@ -23,23 +32,31 @@ mcp = FastMCP(
 )
 
 _client: InBodyClient | None = None
+_client_lock = threading.Lock()
 
 
 def _get_client() -> InBodyClient:
     global _client
-    if _client is None:
-        _client = InBodyClient()
-    return _client
+    with _client_lock:
+        if _client is None:
+            _client = InBodyClient()
+        return _client
 
 
 def _ok(data: dict) -> str:
     return json.dumps({"status": "success", **data}, indent=2)
 
 
+def _error_message(message: str) -> str:
+    return json.dumps({"status": "error", "message": message})
+
+
 def _err(e: Exception) -> str:
     import httpx
 
-    if isinstance(e, httpx.HTTPStatusError):
+    if isinstance(e, InBodyConfigError):
+        msg = str(e)
+    elif isinstance(e, httpx.HTTPStatusError):
         status = e.response.status_code
         if status in (401, 403):
             msg = "Authentication failed. InBody session may have expired -- try again."
@@ -54,9 +71,9 @@ def _err(e: Exception) -> str:
     elif isinstance(e, httpx.ConnectError):
         msg = "Could not connect to InBody. Check network connectivity."
     else:
-        msg = f"{type(e).__name__}: {e}"
+        msg = "InBody request failed. Try again later."
 
-    return json.dumps({"status": "error", "message": msg})
+    return _error_message(msg)
 
 
 def _fmt_datetime(raw: str | None) -> str | None:
@@ -90,12 +107,12 @@ def _scan_summary(record: dict) -> dict:
 # Tools
 # ------------------------------------------------------------------
 
-_READONLY = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-}
+_READONLY = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=True,
+)
 
 
 @mcp.tool(annotations=_READONLY)
@@ -182,11 +199,8 @@ def get_scan(raw_datetime: str | None = None) -> str:
                 (r for r in records if r.get("DATETIMES") == raw_datetime), None
             )
             if record is None:
-                return _err(
-                    ValueError(
-                        f"No scan found with raw_datetime {raw_datetime!r}. "
-                        "Use list_scans to find valid values."
-                    )
+                return _error_message(
+                    "No scan found for that raw_datetime. Use list_scans to find valid values."
                 )
 
         return _ok(
@@ -223,9 +237,10 @@ def main() -> None:
     from dotenv import find_dotenv, load_dotenv
 
     dotenv_path = find_dotenv(usecwd=True)
-    if dotenv_path and load_dotenv(dotenv_path, override=False):
-        logger.info("Loaded .env from %s", dotenv_path)
+    if dotenv_path:
+        load_dotenv(dotenv_path, override=False)
 
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     mcp.run(transport="stdio")
 
 

@@ -15,10 +15,13 @@ jobs:
         uses: astral-sh/setup-uv@v4
 
       - name: Install dependencies
-        run: uv sync
+        run: uv sync --locked
+
+      - name: Run offline tests
+        run: uv run --locked python -m unittest discover -v
 
       - name: Lint with ruff
-        run: uv run ruff check
+        run: uv run --locked ruff check
 
       - name: Check formatting with ruff
-        run: uv run ruff format --check
+        run: uv run --locked ruff format --check

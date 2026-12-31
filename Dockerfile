@@ -9,31 +9,29 @@
 # Base: supercorp/supergateway:uvx (Alpine + Node 20 + uv).
 # We install Python 3.14 via uv.
 
-FROM supercorp/supergateway:uvx
+FROM supercorp/supergateway:uvx@sha256:2ffee900c18d8375096b392c8be15cd344535a05b753a5b182da227ab6306a15
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1 \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
-    UV_TOOL_DIR=/opt/uv-tools \
-    UV_TOOL_BIN_DIR=/usr/local/bin \
+    UV_PROJECT_ENVIRONMENT=/app/.venv \
+    PATH=/app/.venv/bin:$PATH \
     PORT=8080
 
 WORKDIR /app
 
-# Copy the package source. Uses the .dockerignore alongside this file.
-COPY pyproject.toml README.md ./
-COPY src ./src
+# The bundled Node SDK rejects 2025-11-25 requests after Python negotiates it.
+RUN npm install --prefix /usr/local/lib/node_modules/supergateway \
+    --no-save --no-audit --no-fund @modelcontextprotocol/sdk@1.30.0
 
-# Pre-install Python 3.14 into a deterministic location, then install the MCP
-# as a uv tool so its console entry point (`inbody-api-mcp`) lands in
-# /usr/local/bin on $PATH. `--compile-bytecode` writes .pyc files during the
-# build so cold container starts don't pay the compile tax on every spawn of
-# the stdio child by supergateway.
-RUN uv python install 3.14 \
-    && uv tool install --compile-bytecode --python 3.14 . \
-    && inbody-api-mcp --help >/dev/null 2>&1 || true
+RUN uv python install 3.14
+COPY pyproject.toml uv.lock README.md ./
+COPY src ./src
+# Install the locked runtime into /app/.venv and fail the build on import errors.
+RUN uv sync --locked --no-dev --no-editable --python 3.14 \
+    && python -c 'from inbody_api_mcp.server import main'
 
 # supergateway wraps the stdio MCP; `docker run -p` remaps $PORT.
 # --stateful enables Mcp-Session-Id semantics per the MCP streamable-HTTP spec.
