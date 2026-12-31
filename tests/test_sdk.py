@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import unittest
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ from mcp import Client, StdioServerParameters
 from mcp.types import ToolAnnotations
 
 from inbody_api_mcp import InBodyError, server
+from inbody_api_mcp.normalize import find_scan
 
 EMPTY_ENV = {
     "INBODY_LOGIN_ID": "",
@@ -58,9 +60,9 @@ with patch('socket.socket.connect', side_effect=AssertionError('network')) as co
 
     def test_missing_scan_gives_actionable_error(self):
         with patch.object(server, "_get_client") as get_client:
-            get_client.return_value.get_scans.return_value = [
-                {"DATETIMES": "20000101000000"}
-            ]
+            get_client.return_value.get_scan.side_effect = partial(
+                find_scan, [{"DATETIMES": "20000101000000"}]
+            )
             result = json.loads(server.get_scan("unknown"))
         self.assertEqual(result["status"], "error")
         self.assertIn("list_scans", result["message"])
