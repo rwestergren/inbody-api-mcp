@@ -5,9 +5,11 @@ on:
     branches: [main]
   release:
     types: [published]
+  workflow_dispatch:
 
 concurrency:
-  group: docker-${{ github.ref }}
+  # A rejected branch dispatch must not cancel a push build on main.
+  group: docker-${{ github.ref_type == 'tag' && github.ref || github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -21,7 +23,25 @@ jobs:
       attestations: write
 
     steps:
+      - name: Require a release tag for manual dispatch
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          part='(0|[1-9][0-9]*)'
+          release_tag="^refs/tags/v${part}[.]${part}[.]${part}$"
+          if [[ ! "$GITHUB_REF" =~ $release_tag ]]; then
+            echo "::error::Expected a vX.Y.Z release tag."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
+
+      - name: Install uv
+        if: github.ref_type == 'tag'
+        uses: astral-sh/setup-uv@v4
+
+      - name: Set the package version for the locked Docker build
+        if: github.ref_type == 'tag'
+        run: uv version --no-sync "${GITHUB_REF#refs/tags/v}"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3

@@ -17,12 +17,16 @@ This client scopes itself to authentication and read-only InBody scan data.
 
 import logging
 import os
+import threading
+from dataclasses import dataclass
+from time import monotonic
 
 import httpx
 
 logger = logging.getLogger(__name__)
 
 COMMON_URL = "https://appapicommon.lookinbody.com"
+_LOGIN_BACKOFF_SECONDS = 30
 
 # Sentinel sync datetime the app uses to request "everything".
 _FULL_SYNC_DATETIME = "1990-01-01 11:11:11"
@@ -47,6 +51,16 @@ class InBodyError(Exception):
     """Raised when an InBody API call fails."""
 
 
+class InBodyConfigError(InBodyError):
+    """Local configuration guidance safe to show to the caller."""
+
+
+@dataclass(frozen=True, repr=False)
+class _Session:
+    token: str
+    uid: str
+
+
 class InBodyClient:
     """Stateful client for the InBody mobile API.
 
@@ -57,9 +71,9 @@ class InBodyClient:
     def __init__(self) -> None:
         self._api_base: str | None = None
         self._country_number: str | None = None
-        self._token: str | None = None
-        self._refresh_token: str | None = None
-        self._uid: str | None = None
+        self._session: _Session | None = None
+        self._retry_login_at = 0.0
+        self._lock = threading.RLock()
         self._http = httpx.Client(
             headers={
                 "User-Agent": _UA_OKHTTP,
@@ -78,7 +92,7 @@ class InBodyClient:
         password = os.getenv("INBODY_LOGIN_PW")
         country = os.getenv("INBODY_COUNTRY_CODE", "US")
         if not login_id or not password:
-            raise InBodyError(
+            raise InBodyConfigError(
                 "INBODY_LOGIN_ID and INBODY_LOGIN_PW env vars must be set"
             )
         return login_id, password, country
@@ -106,16 +120,19 @@ class InBodyClient:
         Note: the numeric phone code is ambiguous (US, CA, PR all share "1"), so
         we deliberately key host selection on the ISO Code2 rather than Number.
         """
-        if self._api_base is not None:
+        with self._lock:
+            if self._api_base is None:
+                self._api_base, self._country_number = self._resolve_region()
             return self._api_base
 
+    def _resolve_region(self) -> tuple[str, str]:
         _, _, country = self._get_credentials()
         payload = self._envelope("", SyncDatetime=_FULL_SYNC_DATETIME)
         resp = self._http.post(f"{COMMON_URL}/CommonAPI/GetCountryInfoV2", json=payload)
         resp.raise_for_status()
         data = resp.json()
         if not data.get("IsSuccess"):
-            raise InBodyError(f"GetCountryInfoV2 failed: {data.get('ErrorMsg')}")
+            raise InBodyError("Could not resolve the InBody API region")
 
         rows = data.get("Data", []) or []
         api_row = next(
@@ -128,22 +145,13 @@ class InBodyClient:
             None,
         )
         if api_row is None:
-            raise InBodyError(
-                f"No API host found for country {country!r} in GetCountryInfoV2. "
-                "INBODY_COUNTRY_CODE should be an ISO Code2 such as 'US'."
+            raise InBodyConfigError(
+                "No API region found. Set INBODY_COUNTRY_CODE to an ISO code such as 'US'."
             )
 
         # The version segment (e.g. "/V2") is already part of the per-endpoint
         # paths we send, so we keep only the bare domain as the base.
-        self._api_base = api_row["Domain"].rstrip("/")
-        self._country_number = str(api_row.get("Number"))
-        logger.info(
-            "Resolved InBody API base for %s (CountryCode=%s): %s",
-            country,
-            self._country_number,
-            self._api_base,
-        )
-        return self._api_base
+        return api_row["Domain"].rstrip("/"), str(api_row.get("Number"))
 
     def _country_code(self) -> str:
         """Numeric phone code (CountryCode) for request bodies, e.g. '1' for US."""
@@ -156,7 +164,20 @@ class InBodyClient:
     # ------------------------------------------------------------------
 
     def login(self) -> None:
-        """Authenticate with InBody and cache the JWT + UID."""
+        """Explicitly authenticate, even during automatic login backoff."""
+        with self._lock:
+            self._session = None
+            try:
+                self._session = self._login_locked()
+            except InBodyConfigError:
+                raise
+            except InBodyError, httpx.HTTPError, ValueError:
+                # Queued reads must not each submit the same failed password.
+                self._retry_login_at = monotonic() + _LOGIN_BACKOFF_SECONDS
+                raise
+            self._retry_login_at = 0.0
+
+    def _login_locked(self) -> _Session:
         login_id, password, _ = self._get_credentials()
         base = self._resolve_api_base()
         country = self._country_code()
@@ -181,34 +202,39 @@ class InBodyClient:
             SyncType="Main;InBody;Exercise;Nutrition;Sleep;EasyTrainning;BasalMedical;",
         )
 
-        logger.info("Logging in to InBody as %s", login_id)
+        logger.info("Authenticating with InBody")
         resp = self._http.post(
             f"{base}/V2/Main/GetLoginWithSyncDataPartV2", json=payload
         )
         resp.raise_for_status()
         data = resp.json()
 
-        if not data.get("IsSuccess") or not data.get("Token"):
-            raise InBodyError(f"Login failed: {data.get('ErrorMsg') or data}")
+        if not isinstance(data, dict) or not data.get("IsSuccess"):
+            raise InBodyError("InBody authentication failed")
 
-        self._token = data["Token"]
-        self._refresh_token = data.get("RefreshToken")
-        self._uid = (data.get("Data") or {}).get("UID")
-        if not self._uid:
-            raise InBodyError("Login succeeded but no UID returned")
-        logger.info(
-            "InBody login successful (uid=%s, token=%s...)",
-            self._uid,
-            self._token[:12],
-        )
+        token = data.get("Token")
+        profile = data.get("Data")
+        if not token or not isinstance(profile, dict) or not profile.get("UID"):
+            raise InBodyError("InBody authentication returned an incomplete session")
+        logger.info("InBody authentication succeeded")
+        return _Session(token, profile["UID"])
 
-    def _ensure_auth(self) -> None:
-        if self._token is None:
+    def _ensure_auth(self, rejected: _Session | None = None) -> _Session:
+        with self._lock:
+            # A new login may return the same token. Compare the session we sent.
+            if self._session is not rejected:
+                if self._session is None:
+                    raise InBodyError("InBody authentication failed")
+                return self._session
+            if monotonic() < self._retry_login_at:
+                raise InBodyError("InBody authentication failed")
             self.login()
+            assert self._session is not None
+            return self._session
 
-    def _auth_headers(self) -> dict:
+    def _auth_headers(self, token: str) -> dict:
         return {
-            "Authorization": f"Bearer {self._token}",
+            "Authorization": f"Bearer {token}",
             "User-Agent": _UA_DALVIK,
             "Content-Type": "application/json; charset=UTF-8",
             "Accept": "application/json",
@@ -216,47 +242,35 @@ class InBodyClient:
 
     @property
     def uid(self) -> str:
-        self._ensure_auth()
-        assert self._uid is not None
-        return self._uid
+        return self._ensure_auth().uid
 
     # ------------------------------------------------------------------
     # Request helper
     # ------------------------------------------------------------------
 
-    def _post(self, path: str, payload: dict, *, _retried: bool = False) -> dict:
-        """Authenticated POST to the regional API; unwraps the response envelope.
-
-        Re-authenticates once on HTTP 401/403 or a body-level auth failure.
-        """
-        self._ensure_auth()
+    def _post(self, path: str, payload: dict, *, uid_key: str = "uid") -> dict:
+        """Authenticated POST; retry one rejected token with a fresh session."""
         base = self._resolve_api_base()
+        session = self._ensure_auth()
 
-        resp = self._http.post(
-            f"{base}{path}", json=payload, headers=self._auth_headers()
-        )
-
-        if resp.status_code in (401, 403) and not _retried:
-            logger.warning(
-                "InBody auth rejected (%d), re-authenticating", resp.status_code
+        for attempt in range(2):
+            resp = self._http.post(
+                f"{base}{path}",
+                json={**payload, uid_key: session.uid},
+                headers=self._auth_headers(session.token),
             )
-            self._token = None
-            self.login()
-            return self._post(path, payload, _retried=True)
 
-        resp.raise_for_status()
-        data = resp.json()
+            if resp.status_code not in (401, 403) or attempt:
+                resp.raise_for_status()
+                data = resp.json()
+                if not isinstance(data, dict) or data.get("IsSuccess"):
+                    return data
+                error = str(data.get("ErrorMsg") or "").lower()
+                if attempt or not any(s in error for s in ("token", "auth", "expire")):
+                    raise InBodyError("InBody API request failed")
+            session = self._ensure_auth(rejected=session)
 
-        if isinstance(data, dict) and not data.get("IsSuccess"):
-            err = (data.get("ErrorMsg") or "").lower()
-            if not _retried and ("token" in err or "auth" in err or "expire" in err):
-                logger.warning("InBody request rejected (%s), re-authenticating", err)
-                self._token = None
-                self.login()
-                return self._post(path, payload, _retried=True)
-            raise InBodyError(f"InBody API error: {data.get('ErrorMsg') or data}")
-
-        return data
+        raise AssertionError("unreachable")
 
     # ------------------------------------------------------------------
     # Read-only data methods
@@ -267,7 +281,6 @@ class InBodyClient:
         country = self._country_code()
         payload = self._envelope(
             country,
-            uid=self.uid,
             syncDatetime=_FULL_SYNC_DATETIME,
             NumberPerData="100",
             CurrentIndex="0",
@@ -285,11 +298,10 @@ class InBodyClient:
         country = self._country_code()
         payload = self._envelope(
             country,
-            UID=self.uid,
             SyncDatetimeInBody=_FULL_SYNC_DATETIME,
             UseInBodyHomeDevice="false",
         )
-        data = self._post("/V2/InBody/GetInBodyDataTotalCount", payload)
+        data = self._post("/V2/InBody/GetInBodyDataTotalCount", payload, uid_key="UID")
         return int((data.get("Data") or {}).get("InBodyDataCount", 0))
 
     def get_scans(self, number: int = 20, index: int = 0) -> list[dict]:
@@ -306,7 +318,6 @@ class InBodyClient:
         country = self._country_code()
         payload = self._envelope(
             country,
-            uid=self.uid,
             syncDatetime=_FULL_SYNC_DATETIME,
             NumberPerData=str(number),
             CurrentIndex=str(index),
