@@ -11,6 +11,8 @@ from mcp.types import ToolAnnotations
 
 from .backend import Backend, InBodyConfigError, InBodyRequestError, create_client
 
+logger = logging.getLogger(__name__)
+
 
 def _server_version() -> str:
     try:
@@ -48,11 +50,11 @@ def _ok(data: dict) -> str:
 
 
 def _err(e: Exception) -> str:
-    msg = (
-        str(e)
-        if isinstance(e, (InBodyConfigError, InBodyRequestError))
-        else "InBody request failed."
-    )
+    if isinstance(e, (InBodyConfigError, InBodyRequestError)):
+        msg = str(e)
+    else:
+        logger.warning(type(e).__name__)
+        msg = "InBody request failed."
     return json.dumps({"status": "error", "message": msg})
 
 
@@ -160,13 +162,14 @@ def get_scan(raw_datetime: str | None = None) -> str:
     """Get the available metrics for a single InBody or InBody+ scan.
 
     Returns BCA (body composition), MFA (BMI/%fat/muscle with normal ranges),
-    and IMP (impedance). InBody+ includes additional_metrics where available;
-    H30 scans can lack body water and impedance.
+    and IMP (impedance). InBody+ exposes only mapped fields in BCA, MFA, and
+    additional_metrics. IMP is always null for InBody+, regardless of device.
 
     Args:
         raw_datetime: The scan's raw DATETIMES value (YYYYMMDDHHMMSS) from
             list_scans. Defaults to the most recent scan. Legacy lookup searches
-            the latest 100 scans; InBody+ searches the entire history.
+            the latest 100 scans; InBody+ returns the newest matching scan
+            across the entire history.
     """
     try:
         client = _get_client()

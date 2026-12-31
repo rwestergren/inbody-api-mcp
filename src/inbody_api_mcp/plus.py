@@ -1,7 +1,7 @@
 """US InBody+ API client with email and password authentication."""
 
 import os
-from datetime import datetime
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -78,14 +78,24 @@ class InBodyPlusClient(Backend):
         data = self._read("GET", "/inbody-data/measure-data")
         if not isinstance(data, list):
             raise InBodyRequestError("Invalid InBody+ scan history.")
-        records = [plus_scan(row) for row in data]
-        if all(r["MeasuredAt"] for r in records):
-            records.sort(
-                key=lambda r: datetime.fromisoformat(r["MeasuredAt"]), reverse=True
-            )
+        scans = []
+        for row in data:
+            try:
+                scans.append(plus_scan(row))
+            except InBodyRequestError:
+                continue
+        if data and not scans:
+            raise InBodyRequestError("Invalid InBody+ scan history.")
+
+        if all(scan.measured is not None for scan in scans):
+            scans.sort(key=lambda scan: scan.measured, reverse=True)
         else:
-            records.sort(key=lambda r: r["DATETIMES"], reverse=True)
-        return records
+            # Use one clock for the whole history. Known instants break local ties.
+            unknown = datetime.min.replace(tzinfo=UTC)
+            scans.sort(
+                key=lambda scan: (scan.local, scan.measured or unknown), reverse=True
+            )
+        return [scan.record for scan in scans]
 
     def get_scans(self, number: int = 20, index: int = 0) -> list[dict]:
         """Page locally over the newest-first history returned by InBody+."""

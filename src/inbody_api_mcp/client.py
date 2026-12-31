@@ -51,6 +51,9 @@ class InBodyClient(Backend):
     memory, and re-authenticates automatically when the session expires.
     """
 
+    # Legacy can report expiry with just "expired" or "Token is null".
+    _auth_markers = ("token", "auth", "expire")
+
     def __init__(self) -> None:
         super().__init__()
         self._api_base: str | None = None

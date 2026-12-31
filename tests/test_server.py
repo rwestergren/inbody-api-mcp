@@ -53,12 +53,18 @@ class ServerTests(ConnectorTest):
                 self.assertIn("INBODY_LOGIN_ID", self.error(server.get_profile))
         self.assertFalse(self.requests)
 
-    def test_unexpected_exceptions_are_not_echoed(self):
-        with patch.object(server, "_get_client", side_effect=ValueError("sensitive")):
-            for tool in (
-                server.get_profile,
-                server.get_scan_count,
-                server.list_scans,
-                server.get_scan,
+    def test_unexpected_exceptions_log_only_the_type(self):
+        for tool in (
+            server.get_profile,
+            server.get_scan_count,
+            server.list_scans,
+            server.get_scan,
+        ):
+            with (
+                self.subTest(tool=tool.__name__),
+                patch.object(server, "_get_client", side_effect=KeyError("sensitive")),
+                self.assertLogs(server.__name__, "WARNING") as logs,
             ):
-                self.error(tool)
+                self.assertEqual(self.error(tool), "InBody request failed.")
+                self.assertEqual(logs.output, [f"WARNING:{server.__name__}:KeyError"])
+                self.assertIsNone(logs.records[0].exc_info)

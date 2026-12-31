@@ -249,6 +249,77 @@ class PlusTests(ConnectorTest):
         self.assertEqual(latest["datetime"], later["MeasuredAt"])
         self.assertEqual(latest["raw_datetime"], "20250302113000")
 
+    def test_iso_timestamps_keep_local_wall_clock_keys(self):
+        for stamp in (
+            "2025-03-02T12:34:56.123456",
+            "2025-03-02T12:34:56Z",
+            "2025-03-02T12:34:56.123+09:00",
+            "2025-03-02 12:34:56-05:00",
+        ):
+            with self.subTest(timestamp=stamp):
+                self.success([{"DATETIMES": stamp}])
+                detail = self.result(server.get_scan, raw_datetime="20250302123456")
+                self.assertEqual(detail["scan"]["raw_datetime"], "20250302123456")
+
+    def test_missing_measured_at_sorts_every_scan_by_local_time(self):
+        self.success(
+            [
+                {"DATETIMES": "2025-03-02T12:00:00"},
+                {
+                    "DATETIMES": "2025-03-02T11:30:00",
+                    "MeasuredAt": "2025-03-02T11:30:00-08:00",
+                },
+                H30,
+            ]
+        )
+        scans = self.result(server.list_scans)["scans"]
+        self.assertEqual(
+            [scan["raw_datetime"] for scan in scans],
+            ["20250302123456", "20250302120000", "20250302113000"],
+        )
+
+    def test_duplicate_local_time_returns_newest_matching_scan(self):
+        later = dict(H30, MeasuredAt="2025-03-02T12:34:56-08:00", WT=73)
+        for extra in ([], [{"DATETIMES": "2025-03-03T00:00:00"}]):
+            with self.subTest(missing_timestamp=bool(extra)):
+                self.success([H30, later, *extra])
+                detail = self.result(server.get_scan, raw_datetime="20250302123456")
+                self.assertEqual(detail["scan"]["datetime"], later["MeasuredAt"])
+                self.assertEqual(detail["scan"]["BCA"]["WT"], later["WT"])
+
+    def test_local_sort_preserves_fractional_precision_for_duplicate_keys(self):
+        self.success(
+            [
+                {"DATETIMES": "2025-03-02T12:34:56.01", "WT": 72},
+                {"DATETIMES": "2025-03-02T12:34:56.99", "WT": 73},
+            ]
+        )
+        detail = self.result(server.get_scan, raw_datetime="20250302123456")
+        self.assertEqual(detail["scan"]["BCA"]["WT"], 73)
+
+    def test_malformed_rows_are_skipped_before_paging_and_lookup(self):
+        history = [
+            None,
+            {"DATETIMES": "sensitive"},
+            {"DATETIMES": "2025-03-04"},
+            dict(H30, WT={"nested": "sensitive"}),
+            dict(H30, MeasuredAt="sensitive"),
+            {"DATETIMES": "2025-03-01T00:00:00"},
+            H30,
+        ]
+        self.success(history)
+        self.success(history)
+        page = self.result(server.list_scans, limit=1, offset=1)
+        self.assertEqual(page["count"], 1)
+        self.assertEqual(page["scans"][0]["raw_datetime"], "20250301000000")
+        scan = self.result(server.get_scan, raw_datetime="20250302123456")["scan"]
+        self.assertEqual(scan["BCA"]["WT"], H30["WT"])
+
+    def test_wholly_malformed_history_is_an_error(self):
+        for tool in (server.list_scans, server.get_scan):
+            self.success([None, {"DATETIMES": "sensitive"}])
+            self.assertIn("Invalid InBody+ scan history", self.error(tool))
+
     def test_network_errors_are_safe_in_python_and_mcp(self):
         self.responses.extend(
             [httpx.ReadError("sensitive"), httpx.ReadTimeout("sensitive")]
@@ -373,6 +444,7 @@ class PlusTests(ConnectorTest):
         failures = [
             httpx.Response(429),
             httpx.Response(500, text="sensitive"),
+            httpx.Response(200, json={"IsSuccess": False, "ErrorMsg": "Link expired"}),
             httpx.Response(200, json={"IsSuccess": False, "Data": "sensitive"}),
             httpx.Response(200, json={"IsSuccess": True, "Data": "sensitive"}),
             httpx.Response(200, json=None),

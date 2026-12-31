@@ -1,6 +1,7 @@
 """Adapt flat InBody+ data to the profile and scan fields used by the tools."""
 
 from datetime import datetime
+from typing import NamedTuple
 
 from .backend import InBodyRequestError
 
@@ -54,20 +55,36 @@ def _metrics(data: dict, *keys: str) -> dict:
     return metrics
 
 
-def plus_scan(data: object) -> dict:
+class PlusScan(NamedTuple):
+    local: datetime
+    measured: datetime | None
+    record: dict
+
+
+def _timestamp(value: object) -> datetime:
+    # fromisoformat also accepts a date alone and invents a midnight time.
+    if isinstance(value, str) and len(value) > 10:
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    raise InBodyRequestError("Invalid InBody+ measurement timestamp.")
+
+
+def plus_scan(data: object) -> PlusScan:
     if not isinstance(data, dict):
         raise InBodyRequestError("Invalid InBody+ scan.")
-    try:
-        local = datetime.strptime(data.get("DATETIMES"), "%Y-%m-%dT%H:%M:%S")
-        measured_at = data.get("MeasuredAt")
-        if measured_at and datetime.fromisoformat(measured_at).tzinfo is None:
-            measured_at = None
-    except ValueError, TypeError:
-        raise InBodyRequestError("Invalid InBody+ measurement timestamp.") from None
+    local = _timestamp(data.get("DATETIMES")).replace(tzinfo=None)
+    measured_at = data.get("MeasuredAt")
+    measured = None
+    if measured_at not in (None, ""):
+        timestamp = _timestamp(measured_at)
+        if timestamp.tzinfo is not None:
+            measured = timestamp
 
-    return {
+    record = {
         "DATETIMES": local.strftime("%Y%m%d%H%M%S"),
-        "MeasuredAt": measured_at,
+        "MeasuredAt": measured_at if measured else None,
         "BCA": {
             "TBW": None,
             **_metrics(data, "WT", "BFM", "TBW"),
@@ -86,3 +103,4 @@ def plus_scan(data: object) -> dict:
             "MeasurementSource",
         ),
     }
+    return PlusScan(local, measured, record)

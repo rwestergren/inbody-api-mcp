@@ -62,7 +62,13 @@ class _HTTPAuthRejected(httpx.HTTPStatusError, _AuthRejected):
     """Keep HTTP status handling available to existing Python callers."""
 
 
-def _response_payload(response: httpx.Response, operation: str, *, login: bool) -> dict:
+def _response_payload(
+    response: httpx.Response,
+    operation: str,
+    auth_markers: tuple[str, ...],
+    *,
+    login: bool,
+) -> dict:
     """Validate the envelope without forwarding upstream messages or data."""
     status = response.status_code
     if status in (401, 403):
@@ -91,7 +97,7 @@ def _response_payload(response: httpx.Response, operation: str, *, login: bool) 
             if not isinstance(message, str):
                 continue
             message = message.lower()
-            if "unauthorized" in message or (
+            if any(marker in message for marker in auth_markers) or (
                 ("expir" in message or "invalid" in message)
                 and any(word in message for word in ("token", "session", "jwt", "auth"))
             ):
@@ -102,6 +108,7 @@ def _response_payload(response: httpx.Response, operation: str, *, login: bool) 
 
 class Backend(ABC):
     _http: httpx.Client
+    _auth_markers: tuple[str, ...] = ("unauthorized",)
 
     def __init__(self) -> None:
         self._session: _Session | None = None
@@ -164,7 +171,7 @@ class Backend(ABC):
             ) from None
         except httpx.HTTPError, httpx.InvalidURL:
             raise InBodyRequestError("Could not communicate with InBody.") from None
-        return _response_payload(response, operation, login=login)
+        return _response_payload(response, operation, self._auth_markers, login=login)
 
     def _read(
         self,

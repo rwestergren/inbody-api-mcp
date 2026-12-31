@@ -174,3 +174,59 @@ class LegacyTests(ConnectorTest):
         self.assertEqual(
             self.requests[-1].headers["Authorization"], "Bearer replacement"
         )
+
+    def test_rejected_reads_renew_once_and_retry_with_new_token(self):
+        client = InBodyClient()
+        client.login()
+        token = "test-token"
+        for reason in (
+            401,
+            403,
+            "expired",
+            "Authentication required",
+            "Token not valid",
+            "Token is null",
+        ):
+            with (
+                self.subTest(reason=reason),
+                self.assertLogs("inbody_api_mcp", "WARNING"),
+            ):
+                self.requests.clear()
+                rejection = (
+                    httpx.Response(reason)
+                    if isinstance(reason, int)
+                    else httpx.Response(
+                        200, json={"IsSuccess": False, "ErrorMsg": reason}
+                    )
+                )
+                self.responses = [rejection]
+                renewed = f"{token}-new"
+                self.success({"UID": "user-1"}, Token=renewed)
+                self.success({"InBodyDataCount": 2})
+                self.assertEqual(client.get_scan_count(), 2)
+                read, login, retry = self.requests
+                self.assertEqual(login.url.path, "/V2/Main/GetLoginWithSyncDataPartV2")
+                self.assertEqual(read.url, retry.url)
+                self.assertEqual(read.content, retry.content)
+                self.assertEqual(read.headers["Authorization"], f"Bearer {token}")
+                self.assertEqual(retry.headers["Authorization"], f"Bearer {renewed}")
+                token = renewed
+
+    def test_second_http_rejection_is_final_and_clears_session(self):
+        self.responses.append(httpx.Response(401))
+        self.success({"UID": "user-1"}, Token="rejected")
+        self.responses.append(httpx.Response(403))
+        with self.assertLogs("inbody_api_mcp", "WARNING"):
+            self.assertIn("authentication rejected", self.error(server.get_scan_count))
+        self.assertEqual(len(self.requests), 5)
+
+        self.success({"UID": "user-1"}, Token="fresh")
+        self.success({"InBodyDataCount": 2})
+        self.assertEqual(self.result(server.get_scan_count), {"scan_count": 2})
+        self.assertEqual(self.requests[-1].headers["Authorization"], "Bearer fresh")
+
+    def test_rejected_relogin_is_never_retried(self):
+        self.responses.extend([httpx.Response(403), httpx.Response(401)])
+        with self.assertLogs("inbody_api_mcp", "WARNING"):
+            self.assertIn("login failed", self.error(server.get_scan_count))
+        self.assertEqual(len(self.requests), 4)

@@ -169,20 +169,28 @@ All currently available tools are read-only.
 | `list_scans(limit=20, offset=0)` | Newest-first summaries with weight, BMI, body fat, muscle mass, and equipment. |
 | `get_scan(raw_datetime=None)` | Latest scan, or the scan matching a `raw_datetime` from `list_scans`. |
 
-`raw_datetime` is the local measurement time (`YYYYMMDDHHMMSS`). The `datetime`
-field retains the offset from InBody+ `MeasuredAt` when available. Legacy detail
-lookup searches the latest 100 scans. InBody+ downloads the full history for
-each list or detail request, sorts newest first, and applies pagination locally.
-Any listed InBody+ timestamp can be used for detail lookup.
+`raw_datetime` is the local measurement time (`YYYYMMDDHHMMSS`). Legacy detail
+lookup searches the latest 100 scans. InBody+ fetches the full history for each
+list or detail request and applies pagination locally. It skips malformed scans
+and reports an error if a nonempty history has no usable scans. The profile's
+scan count can therefore exceed the number of scans you can list.
 
-Measurements use kilograms and centimeters. `get_scan` returns **BCA** (body
-composition), **MFA** (BMI, body fat percentage, and skeletal muscle mass),
-and **IMP** (impedance). InBody+ maps its flat records into these blocks and
-includes available `_MIN`/`_MAX` ranges. `additional_metrics` can include
-`InBodyScore`, `BMR`, `VFALevel`, `WHR`, `FFM`, `BFMI`, and `MeasurementSource`.
-US InBody+ testing covered H30 scans. Body water and impedance were unavailable
-on those scans and are returned as `null`. Missing values should never be
-interpreted as zero.
+InBody+ preserves the offset from `MeasuredAt` in `datetime` when available.
+If any scan lacks an offset-aware `MeasuredAt`, the whole history sorts by
+local time. For duplicate `raw_datetime` values, `get_scan` returns the newest
+match, using `MeasuredAt` to break local-time ties. Exact ties keep API order.
+
+Measurements use kilograms and centimeters. **InBody+ exposes only these mapped
+scan fields**, including available `_MIN`/`_MAX` ranges for metrics:
+
+- **BCA** (body composition): `WT`, `BFM`, `TBW`, and `EQUIP`.
+- **MFA**: `BMI`, `SMM`, and `PBF`.
+- **additional_metrics**: `InBodyScore`, `BMR`, `VFALevel`, `WHR`, `FFM`, `BFMI`,
+  and `MeasurementSource`.
+
+**IMP (impedance) is always `null` for InBody+**, regardless of device. Legacy
+scans can include impedance. Total body water (`TBW`) was unavailable on the
+H30 scans tested. A `null` value means unavailable, never zero.
 
 ## How It Works
 
