@@ -3,7 +3,9 @@
 import json
 import logging
 import threading
+from collections.abc import Callable
 from datetime import datetime
+from functools import wraps
 from importlib.metadata import PackageNotFoundError, version
 
 from mcp.server.mcpserver import MCPServer
@@ -58,6 +60,18 @@ def _err(e: Exception) -> str:
     return json.dumps({"status": "error", "message": msg})
 
 
+def _redact_errors[**P](tool: Callable[P, str]) -> Callable[P, str]:
+    @wraps(tool)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> str:
+        try:
+            return tool(*args, **kwargs)
+        # Unexpected errors can contain credentials or health data.
+        except Exception as e:  # noqa: BLE001
+            return _err(e)
+
+    return wrapped
+
+
 def _fmt_datetime(raw: str | None) -> str | None:
     """Format an InBody DATETIMES string (YYYYMMDDHHMMSS) as ISO 8601."""
     if not raw or len(raw) < 14:
@@ -98,45 +112,42 @@ _READONLY = ToolAnnotations(
 
 
 @mcp.tool(annotations=_READONLY)
+@_redact_errors
 def get_profile() -> str:
     """Get the InBody or InBody+ user profile.
 
     Returns identity and baseline body metrics (name, gender, age, height,
     weight, email). InBody+ can omit profile weight; use list_scans for measured weight.
     """
-    try:
-        client = _get_client()
-        info = client.get_user_info()
-        return _ok(
-            {
-                "profile": {
-                    "uid": info.get("UID"),
-                    "name": info.get("Name"),
-                    "gender": info.get("Gender"),
-                    "age": info.get("Age"),
-                    "birthday": info.get("Birthday"),
-                    "height_cm": info.get("Height"),
-                    "weight_kg": info.get("Weight"),
-                    "email": info.get("Email"),
-                }
+    client = _get_client()
+    info = client.get_user_info()
+    return _ok(
+        {
+            "profile": {
+                "uid": info.get("UID"),
+                "name": info.get("Name"),
+                "gender": info.get("Gender"),
+                "age": info.get("Age"),
+                "birthday": info.get("Birthday"),
+                "height_cm": info.get("Height"),
+                "weight_kg": info.get("Weight"),
+                "email": info.get("Email"),
             }
-        )
-    except Exception as e:
-        return _err(e)
+        }
+    )
 
 
 @mcp.tool(annotations=_READONLY)
+@_redact_errors
 def get_scan_count() -> str:
     """Get the total number of InBody scans available for the account."""
-    try:
-        client = _get_client()
-        count = client.get_scan_count()
-        return _ok({"scan_count": count})
-    except Exception as e:
-        return _err(e)
+    client = _get_client()
+    count = client.get_scan_count()
+    return _ok({"scan_count": count})
 
 
 @mcp.tool(annotations=_READONLY)
+@_redact_errors
 def list_scans(limit: int = 20, offset: int = 0) -> str:
     """List InBody scans with headline metrics, newest first.
 
@@ -148,16 +159,14 @@ def list_scans(limit: int = 20, offset: int = 0) -> str:
         limit: Maximum number of scans to return (default 20).
         offset: Pagination offset into the scan history (default 0).
     """
-    try:
-        client = _get_client()
-        records = client.get_scans(number=limit, index=offset)
-        scans = [_scan_summary(r) for r in records]
-        return _ok({"count": len(scans), "scans": scans})
-    except Exception as e:
-        return _err(e)
+    client = _get_client()
+    records = client.get_scans(number=limit, index=offset)
+    scans = [_scan_summary(r) for r in records]
+    return _ok({"count": len(scans), "scans": scans})
 
 
 @mcp.tool(annotations=_READONLY)
+@_redact_errors
 def get_scan(raw_datetime: str | None = None) -> str:
     """Get the available metrics for a single InBody or InBody+ scan.
 
@@ -171,26 +180,23 @@ def get_scan(raw_datetime: str | None = None) -> str:
             the latest 100 scans; InBody+ returns the newest matching scan
             across the entire history.
     """
-    try:
-        client = _get_client()
-        record = client.get_scan(raw_datetime)
-        if record is None:
-            return _ok({"scan": None, "note": "No scans found."})
+    client = _get_client()
+    record = client.get_scan(raw_datetime)
+    if record is None:
+        return _ok({"scan": None, "note": "No scans found."})
 
-        summary = _scan_summary(record)
-        scan = {
-            "datetime": summary["datetime"],
-            "raw_datetime": summary["raw_datetime"],
-            "summary": summary,
-            "BCA": record.get("BCA"),
-            "MFA": record.get("MFA"),
-            "IMP": record.get("IMP"),
-        }
-        if "additional_metrics" in record:
-            scan["additional_metrics"] = record["additional_metrics"]
-        return _ok({"scan": scan})
-    except Exception as e:
-        return _err(e)
+    summary = _scan_summary(record)
+    scan = {
+        "datetime": summary["datetime"],
+        "raw_datetime": summary["raw_datetime"],
+        "summary": summary,
+        "BCA": record.get("BCA"),
+        "MFA": record.get("MFA"),
+        "IMP": record.get("IMP"),
+    }
+    if "additional_metrics" in record:
+        scan["additional_metrics"] = record["additional_metrics"]
+    return _ok({"scan": scan})
 
 
 # ------------------------------------------------------------------

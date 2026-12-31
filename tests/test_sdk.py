@@ -41,6 +41,7 @@ with patch('socket.socket.connect', side_effect=AssertionError('network')) as co
 """
         result = subprocess.run(
             [sys.executable, "-I", "-c", code],
+            check=False,
             env=EMPTY_ENV,
             capture_output=True,
             text=True,
